@@ -1,6 +1,9 @@
-# wv2wall
+# wv2wall (3tomoe-overlay)
 
 `wv2wall` is a Windows Forms app that hosts a WebView2 surface *behind* desktop icons (attached to `WorkerW/Progman`) so a web page can act like a live wallpaper. It includes a tray menu for URL + monitor mode selection, and low-level input hooks to forward mouse/keyboard to the WebView (scrolling works!) while preserving normal desktop behavior (desktop icons + right-click menu). 
+
+## 3tomoe Overlay
+This branch is designed to be used with 3tomoe desktop UI and has specific forms and message passing dedicated to the app. 
 
 
 ## Requirements

@@ -2,8 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -15,7 +17,7 @@ internal static class Program
     private static void Main()
     {
         ApplicationConfiguration.Initialize();
-        Application.Run(new WallpaperContext("http://127.0.0.1:5500"));
+        Application.Run(new WallpaperContext("http://127.0.0.1:5000"));
     }
 }
 
@@ -26,14 +28,22 @@ internal sealed class WallpaperContext : ApplicationContext
     private readonly ContextMenuStrip _menu;
     private readonly List<ToolStripMenuItem> _monitorItems = new();
     private readonly List<DeskForm> _forms = new();
+    private readonly HashSet<int> _overlayShortcutKeysDown = new();
     private ToolStripMenuItem? _spanItem;
     private ToolStripMenuItem? _allItem;
+    private ToolStripMenuItem? _overlayEnabledItem;
     private WallpaperMode _mode = WallpaperMode.Span;
     private WallpaperMode _pendingMode = WallpaperMode.Span;
     private int _selectedMonitor;
     private int _pendingMonitor;
     private bool _switching;
     private bool _exiting;
+    private bool _overlayEnabled;
+    private bool _overlayForcingHideMode;
+    private OverlayForm? _overlayForm;
+    private readonly string _settingsPath;
+
+    private const string SettingsFileName = "settings.json";
 
     private IntPtr _mouseHook;
     private IntPtr _keyboardHook;
@@ -41,6 +51,7 @@ internal sealed class WallpaperContext : ApplicationContext
     private LowLevelKeyboardProc? _keyboardProc;
     private bool _isWallpaperFocused = true;
     private bool _isInteractingWithDesktop = false;
+    private long _lastWallpaperInteractionTick;
 
     // Hook constants
     private const int WH_KEYBOARD_LL = 13;
@@ -66,6 +77,9 @@ internal sealed class WallpaperContext : ApplicationContext
     public WallpaperContext(string url)
     {
         _url = url;
+        _settingsPath = Path.Combine(Application.UserAppDataPath, SettingsFileName);
+        LoadSettings();
+
         _menu = new ContextMenuStrip();
         _tray = new NotifyIcon
         {
@@ -108,7 +122,7 @@ internal sealed class WallpaperContext : ApplicationContext
 
     private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 && _isWallpaperFocused)
+        if (nCode >= 0)
         {
             int msg = (int)wParam;
             if (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP)
@@ -116,45 +130,147 @@ internal sealed class WallpaperContext : ApplicationContext
                 var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
                 int vk = (int)info.vkCode;
 
-                // 1. ALWAYS PASS-THROUGH CRITICAL SYSTEM KEYS
-                // VK_LWIN(0x5B), VK_RWIN(0x5C), VK_SNAPSHOT(0x2C)
-                if (vk == 0x5B || vk == 0x5C || vk == 0x2C)
+                if (msg == WM_KEYUP || msg == WM_SYSKEYUP)
                 {
-                    if (_forms.Count > 0) _forms[0].PostKey(msg, vk, (int)info.scanCode, (int)info.flags);
-                    return CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+                    _overlayShortcutKeysDown.Remove(vk);
                 }
 
-                // 2. HANDLE ALT+TAB
-                // VK_TAB = 0x09
-                if (vk == 0x09)
+                // OVERLAY SHORTCUTS (only on key-down, not key-up)
+                // Alt+R = Run, Alt+3 = App Launcher, Alt+` = System Info
+                if (_overlayEnabled && (msg == WM_SYSKEYDOWN || msg == WM_KEYDOWN))
                 {
-                    bool altDown = (GetKeyState(0x12) & 0x8000) != 0; // VK_MENU
+                    bool altDown = (GetKeyState(0x12) & 0x8000) != 0;
                     if (altDown)
                     {
-                        return CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+                        string? modalName = vk switch
+                        {
+                            0x52 => "run",      // VK_R
+                            0x33 => "menu3",    // VK_3
+                            0xC0 => "sysinfo",  // VK_OEM_3 (backtick)
+                            _ => null
+                        };
+                        if (modalName != null)
+                        {
+                            if (_overlayShortcutKeysDown.Contains(vk))
+                            {
+                                return (IntPtr)1;
+                            }
+
+                            _overlayShortcutKeysDown.Add(vk);
+                            EnsureOverlayForm();
+                            _overlayForm!.ShowModal(modalName);
+                            PushCurrentAccentToOverlay();
+                            return (IntPtr)1; // Swallow
+                        }
                     }
                 }
 
-                // 3. HANDLE MODIFIERS (Shift, Ctrl, Alt, CapsLock)
-                // Pass to OS AND WebView
-                // VK_SHIFT(0x10), VK_CONTROL(0x11), VK_MENU(0x12), VK_CAPITAL(0x14)
-                if (vk == 0x10 || vk == 0x11 || vk == 0x12 || vk == 0x14 ||
-                    vk == 0xA0 || vk == 0xA1 || vk == 0xA2 || vk == 0xA3 || vk == 0xA4 || vk == 0xA5)
+                // If overlay is visible, let the OS handle the keys naturally.
+                // We do NOT swallow them or PostKey them. The overlay window is focused,
+                // so it will receive them automatically.
+                if (_overlayEnabled && _overlayForm != null && _overlayForm.IsOverlayVisible)
                 {
-                    if (_forms.Count > 0) _forms[0].PostKey(msg, vk, (int)info.scanCode, (int)info.flags);
+                    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && vk == 0x1B)
+                    {
+                        _overlayForm.TriggerEscape();
+                        return (IntPtr)1;
+                    }
+
+                    // Ensure overlay keyboard navigation works immediately on open,
+                    // even before focus fully settles to the WebView window.
+                    if (IsOverlayNavigationKey(vk) &&
+                        (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP))
+                    {
+                        bool isKeyDown = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                        _overlayForm.TriggerNavigationKey(vk, isKeyDown);
+                        return (IntPtr)1;
+                    }
+
                     return CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
                 }
+            }
 
-                // 4. CONTENT KEYS
-                if (_forms.Count > 0)
+            // Dynamic check for wallpaper focus to prevent sticky input capture
+            bool actuallyFocused = false;
+            IntPtr fg = GetForegroundWindow();
+            if (IsDesktopWindow(fg)) actuallyFocused = true;
+            else
+            {
+                foreach (var f in _forms)
                 {
-                    _forms[0].PostKey(msg, vk, (int)info.scanCode, (int)info.flags);
-                    return (IntPtr)1; // Swallow
+                    if (f.Handle == fg)
+                    {
+                        actuallyFocused = true;
+                        break;
+                    }
+                }
+            }
+
+            if (_isWallpaperFocused || actuallyFocused)
+            {
+                bool allowDuringFocusTransition = _isWallpaperFocused
+                    && !actuallyFocused
+                    && (Environment.TickCount64 - _lastWallpaperInteractionTick) <= 1500;
+
+                // Double check if we really should be swallowing keys.
+                // Keep routing briefly after wallpaper click even if foreground
+                // lags behind (desktop host windows are often non-activating).
+                if (!actuallyFocused && !allowDuringFocusTransition)
+                {
+                    // Stale state, user probably Alt-Tabbed out
+                    _isWallpaperFocused = false;
+                }
+                else
+                {
+                    if (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP)
+                    {
+                        var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
+                        int vk = (int)info.vkCode;
+
+                        // 1. ALWAYS PASS-THROUGH CRITICAL SYSTEM KEYS
+                        // VK_LWIN(0x5B), VK_RWIN(0x5C), VK_SNAPSHOT(0x2C)
+                        if (vk == 0x5B || vk == 0x5C || vk == 0x2C)
+                        {
+                            if (_forms.Count > 0) _forms[0].PostKey(msg, vk, (int)info.scanCode, (int)info.flags);
+                            return CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+                        }
+
+                        // 2. HANDLE ALT+TAB
+                        // VK_TAB = 0x09
+                        if (vk == 0x09)
+                        {
+                            bool altDown = (GetKeyState(0x12) & 0x8000) != 0; // VK_MENU
+                            if (altDown)
+                            {
+                                return CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+                            }
+                        }
+
+                        // 3. HANDLE MODIFIERS (Shift, Ctrl, Alt, CapsLock)
+                        // Pass to OS AND WebView
+                        // VK_SHIFT(0x10), VK_CONTROL(0x11), VK_MENU(0x12), VK_CAPITAL(0x14)
+                        if (vk == 0x10 || vk == 0x11 || vk == 0x12 || vk == 0x14 ||
+                            vk == 0xA0 || vk == 0xA1 || vk == 0xA2 || vk == 0xA3 || vk == 0xA4 || vk == 0xA5)
+                        {
+                            if (_forms.Count > 0) _forms[0].PostKey(msg, vk, (int)info.scanCode, (int)info.flags);
+                            return CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
+                        }
+
+                        // 4. CONTENT KEYS
+                        if (_forms.Count > 0)
+                        {
+                            _forms[0].PostKey(msg, vk, (int)info.scanCode, (int)info.flags);
+                            return (IntPtr)1; // Swallow
+                        }
+                    }
                 }
             }
         }
         return CallNextHookEx(_keyboardHook, nCode, wParam, lParam);
     }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
     private static extern short GetKeyState(int nVirtKey);
@@ -226,6 +342,13 @@ internal sealed class WallpaperContext : ApplicationContext
     {
         if (nCode >= 0)
         {
+            // If the overlay is visible, don't intercept mouse events at all.
+            // Let the OS deliver them naturally to the overlay window.
+            if (_overlayEnabled && _overlayForm != null && _overlayForm.IsOverlayVisible)
+            {
+                return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+            }
+
             int msg = (int)wParam;
             var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
             var pt = new Point(info.pt.X, info.pt.Y);
@@ -240,8 +363,9 @@ internal sealed class WallpaperContext : ApplicationContext
             }
 
             IntPtr hWndUnderMouse = WindowFromPoint(info.pt);
+            bool isWallpaperWindow = IsWallpaperWindow(hWndUnderMouse);
 
-            if (IsDesktopWindow(hWndUnderMouse))
+            if (IsDesktopWindow(hWndUnderMouse) || isWallpaperWindow)
             {
                 if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP)
                 {
@@ -271,6 +395,7 @@ internal sealed class WallpaperContext : ApplicationContext
                 if (msg == WM_LBUTTONDOWN || msg == WM_MBUTTONDOWN)
                 {
                     _isWallpaperFocused = true;
+                    _lastWallpaperInteractionTick = Environment.TickCount64;
                 }
 
                 DeskForm? targetForm = null;
@@ -319,6 +444,24 @@ internal sealed class WallpaperContext : ApplicationContext
             }
         }
         return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+    }
+
+    private bool IsWallpaperWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+
+        IntPtr root = GetAncestor(hwnd, GetAncestorFlags.GetRoot);
+        if (root == IntPtr.Zero) root = hwnd;
+
+        foreach (var form in _forms)
+        {
+            if (form.Handle == root || form.Handle == hwnd)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private int GetModifierKeys()
@@ -405,6 +548,50 @@ internal sealed class WallpaperContext : ApplicationContext
         return false;
     }
 
+    private void EnsureOverlayForm()
+    {
+        if (_overlayForm == null || _overlayForm.IsDisposed)
+        {
+            _overlayForm = new OverlayForm(_url);
+            _overlayForm.OverlayVisibilityChanged += OnOverlayVisibilityChanged;
+        }
+    }
+
+    private void OnOverlayVisibilityChanged(bool visible)
+    {
+        if (visible)
+        {
+            _overlayForcingHideMode = true;
+            foreach (var form in _forms)
+            {
+                form.SetOverlayHideMode(true);
+            }
+            return;
+        }
+
+        if (_overlayForcingHideMode)
+        {
+            foreach (var form in _forms)
+            {
+                form.SetOverlayHideMode(false);
+            }
+            _overlayForcingHideMode = false;
+        }
+    }
+
+    private void PushCurrentAccentToOverlay()
+    {
+        if (_overlayForm == null || _overlayForm.IsDisposed) return;
+        if (_forms.Count == 0) return;
+
+        _forms[0].RequestUiAccentRgb((rgb) =>
+        {
+            if (string.IsNullOrWhiteSpace(rgb)) return;
+            if (_overlayForm == null || _overlayForm.IsDisposed) return;
+            _overlayForm.ApplyUiAccent(rgb);
+        });
+    }
+
     private void BuildMenu()
     {
         _menu.Items.Clear();
@@ -427,6 +614,16 @@ internal sealed class WallpaperContext : ApplicationContext
             _monitorItems.Add(item);
             _menu.Items.Add(item);
         }
+
+        _menu.Items.Add(new ToolStripSeparator());
+
+        _overlayEnabledItem = new ToolStripMenuItem("Enable Overlay", null, (_, _) => ToggleOverlay());
+        _overlayEnabledItem.Checked = _overlayEnabled;
+        _menu.Items.Add(_overlayEnabledItem);
+
+        _menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add(new ToolStripMenuItem("Refresh", null, (_, _) => RefreshWallpaper()));
+        _menu.Items.Add(new ToolStripMenuItem("Reset (Clear Cache)", null, async (_, _) => await ResetWallpaperAsync()));
 
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(new ToolStripMenuItem("Exit", null, (_, _) => Exit()));
@@ -461,12 +658,85 @@ internal sealed class WallpaperContext : ApplicationContext
         UpdateChecks();
     }
 
+    private void ToggleOverlay()
+    {
+        _overlayEnabled = !_overlayEnabled;
+        _overlayShortcutKeysDown.Clear();
+        if (_overlayEnabledItem != null)
+        {
+            _overlayEnabledItem.Checked = _overlayEnabled;
+        }
+
+        if (!_overlayEnabled && _overlayForm != null && !_overlayForm.IsDisposed)
+        {
+            if (_overlayForcingHideMode)
+            {
+                foreach (var form in _forms)
+                {
+                    form.SetOverlayHideMode(false);
+                }
+                _overlayForcingHideMode = false;
+            }
+
+            _overlayForm.Close();
+            _overlayForm = null;
+        }
+    }
+
+    private static bool IsOverlayNavigationKey(int vk)
+    {
+        // Arrows, Enter, and Vim hjkl keys.
+        return vk == 0x25 || // Left
+               vk == 0x26 || // Up
+               vk == 0x27 || // Right
+               vk == 0x28 || // Down
+               vk == 0x0D || // Enter
+               vk == 0x48 || // H
+               vk == 0x4A || // J
+               vk == 0x4B || // K
+               vk == 0x4C;   // L
+    }
+
+    private void RefreshWallpaper()
+    {
+        foreach (var form in _forms)
+        {
+            form.RefreshPage();
+        }
+    }
+
+    private async Task ResetWallpaperAsync()
+    {
+        foreach (var form in _forms)
+        {
+            await form.ResetPageAndClearCacheAsync();
+        }
+    }
+
     private void ApplyMode()
     {
         var screens = Screen.AllScreens;
         if (screens.Length == 0) return;
 
         if (_selectedMonitor >= screens.Length) _selectedMonitor = 0;
+
+        SaveSettings();
+
+        // Reset overlay on mode change to handle resolution changes or URL updates
+        if (_overlayForm != null && !_overlayForm.IsDisposed)
+        {
+            if (_overlayForcingHideMode)
+            {
+                foreach (var form in _forms)
+                {
+                    form.SetOverlayHideMode(false);
+                }
+                _overlayForcingHideMode = false;
+            }
+
+            _overlayForm.Close();
+            _overlayForm = null;
+        }
 
         if (_forms.Count > 0)
         {
@@ -546,6 +816,60 @@ internal sealed class WallpaperContext : ApplicationContext
         {
             _monitorItems[i].Checked = _mode == WallpaperMode.Single && i == _selectedMonitor;
         }
+
+        if (_overlayEnabledItem != null)
+        {
+            _overlayEnabledItem.Checked = _overlayEnabled;
+        }
+    }
+
+    private void LoadSettings()
+    {
+        try
+        {
+            if (!File.Exists(_settingsPath)) return;
+
+            string json = File.ReadAllText(_settingsPath);
+            var settings = JsonSerializer.Deserialize<AppSettings>(json);
+            if (settings == null) return;
+
+            if (Enum.TryParse(settings.MonitorMode, true, out WallpaperMode parsedMode))
+            {
+                _mode = parsedMode;
+            }
+
+            if (settings.SelectedMonitor >= 0)
+            {
+                _selectedMonitor = settings.SelectedMonitor;
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private void SaveSettings()
+    {
+        try
+        {
+            string? directory = Path.GetDirectoryName(_settingsPath);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            var settings = new AppSettings
+            {
+                MonitorMode = _mode.ToString(),
+                SelectedMonitor = _selectedMonitor
+            };
+
+            string json = JsonSerializer.Serialize(settings);
+            File.WriteAllText(_settingsPath, json);
+        }
+        catch
+        {
+        }
     }
 
     private void Exit()
@@ -555,8 +879,21 @@ internal sealed class WallpaperContext : ApplicationContext
         {
             form.Close();
         }
+        if (_overlayForm != null && !_overlayForm.IsDisposed)
+        {
+            if (_overlayForcingHideMode)
+            {
+                foreach (var form in _forms)
+                {
+                    form.SetOverlayHideMode(false);
+                }
+                _overlayForcingHideMode = false;
+            }
 
-        if (_forms.Count == 0)
+            _overlayForm.Close();
+        }
+
+        if (_forms.Count == 0 && (_overlayForm == null || _overlayForm.IsDisposed))
         {
             UninstallHooks();
             _tray.Visible = false;
@@ -566,6 +903,12 @@ internal sealed class WallpaperContext : ApplicationContext
     }
 
     private enum WallpaperMode { Span, All, Single }
+
+    private sealed class AppSettings
+    {
+        public string MonitorMode { get; set; } = WallpaperMode.Span.ToString();
+        public int SelectedMonitor { get; set; }
+    }
 
     private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
     private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -828,6 +1171,167 @@ public sealed class DeskForm : Form
         }
 
         PostMessage(wvHwnd, finalMsg, (IntPtr)vkCode, (IntPtr)newLParam);
+    }
+
+    public void RefreshPage()
+    {
+        if (_wv == null || _wv.IsDisposed || _wv.CoreWebView2 == null) return;
+        try
+        {
+            _wv.CoreWebView2.Reload();
+        }
+        catch
+        {
+        }
+    }
+
+    public async Task ResetPageAndClearCacheAsync()
+    {
+        if (_wv == null || _wv.IsDisposed || _wv.CoreWebView2 == null) return;
+
+        try
+        {
+            await _wv.CoreWebView2.Profile.ClearBrowsingDataAsync();
+        }
+        catch
+        {
+            try
+            {
+                await _wv.CoreWebView2.CallDevToolsProtocolMethodAsync("Network.clearBrowserCache", "{}");
+                await _wv.CoreWebView2.CallDevToolsProtocolMethodAsync("Network.clearBrowserCookies", "{}");
+            }
+            catch
+            {
+            }
+        }
+
+        try
+        {
+            const string clearClientStorageScript = @"(async () => {
+  try { localStorage.clear(); } catch {}
+  try { sessionStorage.clear(); } catch {}
+  try {
+    if (window.caches && caches.keys) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    }
+  } catch {}
+  try {
+    if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((r) => r.unregister()));
+    }
+  } catch {}
+})();";
+
+            await _wv.CoreWebView2.ExecuteScriptAsync(clearClientStorageScript);
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            _wv.CoreWebView2.Navigate(BuildResetUrl());
+        }
+        catch
+        {
+        }
+    }
+
+    public void SetOverlayHideMode(bool hidden)
+    {
+        if (_wv == null || _wv.IsDisposed || _wv.CoreWebView2 == null) return;
+        _ = SetOverlayHideModeInternal(hidden);
+    }
+
+    private async Task SetOverlayHideModeInternal(bool hidden)
+    {
+        if (_wv == null || _wv.IsDisposed || _wv.CoreWebView2 == null) return;
+
+        string hiddenJson = hidden ? "true" : "false";
+        string script =
+            "(() => {" +
+            "const hidden = " + hiddenJson + ";" +
+            "const body = document.body;" +
+            "if (!body) return;" +
+            "const applyHidden = (value) => {" +
+            "if (typeof window.__setUiHiddenState === 'function') {" +
+            "try { window.__setUiHiddenState(!!value); } catch {}" +
+            "} else {" +
+            "if (value) body.classList.add('ui-hidden'); else body.classList.remove('ui-hidden');" +
+            "}" +
+            "try { localStorage.setItem('uiHidden', value ? 'true' : 'false'); } catch {}" +
+            "};" +
+            "if (hidden) {" +
+            "if (window.__wv2wallPrevUiHidden === undefined) {" +
+            "window.__wv2wallPrevUiHidden = body.classList.contains('ui-hidden');" +
+            "}" +
+            "applyHidden(true);" +
+            "return;" +
+            "}" +
+            "const prev = window.__wv2wallPrevUiHidden;" +
+            "if (prev === true) {" +
+            "applyHidden(true);" +
+            "} else {" +
+            "applyHidden(false);" +
+            "}" +
+            "delete window.__wv2wallPrevUiHidden;" +
+            "})();";
+
+        try
+        {
+            await _wv.CoreWebView2.ExecuteScriptAsync(script);
+        }
+        catch
+        {
+        }
+    }
+
+    private string BuildResetUrl()
+    {
+        string target = _url;
+        int hashIndex = target.IndexOf('#');
+        string hash = hashIndex >= 0 ? target.Substring(hashIndex) : string.Empty;
+        string basePart = hashIndex >= 0 ? target.Substring(0, hashIndex) : target;
+        string separator = basePart.Contains("?") ? "&" : "?";
+        long stamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        return $"{basePart}{separator}wv2wall_reset={stamp}{hash}";
+    }
+
+    public void RequestUiAccentRgb(Action<string?> callback)
+    {
+        if (_wv == null || _wv.IsDisposed || _wv.CoreWebView2 == null)
+        {
+            callback(null);
+            return;
+        }
+
+        _ = RequestUiAccentRgbInternal(callback);
+    }
+
+    private async Task RequestUiAccentRgbInternal(Action<string?> callback)
+    {
+        try
+        {
+            const string script = "(() => (getComputedStyle(document.documentElement).getPropertyValue('--ui-accent-rgb') || '').trim())();";
+            string result = await _wv.CoreWebView2!.ExecuteScriptAsync(script);
+
+            string? rgb = null;
+            try
+            {
+                rgb = JsonSerializer.Deserialize<string>(result);
+            }
+            catch
+            {
+            }
+
+            callback(string.IsNullOrWhiteSpace(rgb) ? null : rgb);
+        }
+        catch
+        {
+            callback(null);
+        }
     }
 
     [DllImport("user32.dll")]
