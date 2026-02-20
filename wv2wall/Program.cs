@@ -41,6 +41,7 @@ internal sealed class WallpaperContext : ApplicationContext
     private bool _overlayEnabled;
     private bool _overlayForcingHideMode;
     private OverlayForm? _overlayForm;
+    private double _overlayRequestedBackgroundBlur;
     private readonly string _settingsPath;
 
     private const string SettingsFileName = "settings.json";
@@ -136,12 +137,13 @@ internal sealed class WallpaperContext : ApplicationContext
                 }
 
                 // OVERLAY SHORTCUTS (only on key-down, not key-up)
-                // Alt+R = Run, Alt+3 = App Launcher, Alt+` = System Info
+                // Alt+R = Run, Alt+3 = App Launcher, Alt+` = Settings/Quick Menu, Alt+W = Overlay only
                 if (_overlayEnabled && (msg == WM_SYSKEYDOWN || msg == WM_KEYDOWN))
                 {
                     bool altDown = (GetKeyState(0x12) & 0x8000) != 0;
                     if (altDown)
                     {
+                        bool overlayOnly = vk == 0x57; // VK_W
                         string? modalName = vk switch
                         {
                             0x52 => "run",      // VK_R
@@ -149,7 +151,7 @@ internal sealed class WallpaperContext : ApplicationContext
                             0xC0 => "sysinfo",  // VK_OEM_3 (backtick)
                             _ => null
                         };
-                        if (modalName != null)
+                        if (modalName != null || overlayOnly)
                         {
                             if (_overlayShortcutKeysDown.Contains(vk))
                             {
@@ -158,7 +160,15 @@ internal sealed class WallpaperContext : ApplicationContext
 
                             _overlayShortcutKeysDown.Add(vk);
                             EnsureOverlayForm();
-                            _overlayForm!.ShowModal(modalName);
+                            _overlayForm!.ApplyOverlayViewport(GetOverlayAnchorViewport());
+                            if (overlayOnly)
+                            {
+                                _overlayForm!.ShowOverlayOnly();
+                            }
+                            else
+                            {
+                                _overlayForm!.ShowModal(modalName!);
+                            }
                             PushCurrentAccentToOverlay();
                             return (IntPtr)1; // Swallow
                         }
@@ -554,6 +564,17 @@ internal sealed class WallpaperContext : ApplicationContext
         {
             _overlayForm = new OverlayForm(_url);
             _overlayForm.OverlayVisibilityChanged += OnOverlayVisibilityChanged;
+            _overlayForm.OverlayBlurRequested += OnOverlayBlurRequested;
+        }
+    }
+
+    private void OnOverlayBlurRequested(double blur)
+    {
+        _overlayRequestedBackgroundBlur = Math.Max(0, blur);
+        System.Diagnostics.Debug.WriteLine($"[WallpaperContext] OnOverlayBlurRequested blur={blur} forms={_forms.Count}");
+        foreach (var form in _forms)
+        {
+            form.SetOverlayBackgroundBlur(_overlayRequestedBackgroundBlur);
         }
     }
 
@@ -590,6 +611,50 @@ internal sealed class WallpaperContext : ApplicationContext
             if (_overlayForm == null || _overlayForm.IsDisposed) return;
             _overlayForm.ApplyUiAccent(rgb);
         });
+    }
+
+    private Rectangle GetOverlayAnchorViewport()
+    {
+        if (_forms.Count == 0)
+        {
+            return new Rectangle(0, 0, SystemInformation.VirtualScreen.Width, SystemInformation.VirtualScreen.Height);
+        }
+
+        int index = -1;
+        if (_mode == WallpaperMode.Single)
+        {
+            index = _selectedMonitor;
+        }
+        else
+        {
+            if (_selectedMonitor >= 0 && _selectedMonitor < _forms.Count)
+            {
+                index = _selectedMonitor;
+            }
+            else
+            {
+                var screens = Screen.AllScreens;
+                for (int i = 0; i < screens.Length; i++)
+                {
+                    if (screens[i].Primary)
+                    {
+                        index = i;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (index < 0 || index >= _forms.Count) index = 0;
+
+        Rectangle virtualBounds = SystemInformation.VirtualScreen;
+        Rectangle target = _forms[index].Bounds;
+        return new Rectangle(
+            target.Left - virtualBounds.Left,
+            target.Top - virtualBounds.Top,
+            target.Width,
+            target.Height
+        );
     }
 
     private void BuildMenu()
@@ -699,6 +764,8 @@ internal sealed class WallpaperContext : ApplicationContext
 
     private void RefreshWallpaper()
     {
+        ResetOverlayForReload();
+
         foreach (var form in _forms)
         {
             form.RefreshPage();
@@ -707,10 +774,29 @@ internal sealed class WallpaperContext : ApplicationContext
 
     private async Task ResetWallpaperAsync()
     {
+        ResetOverlayForReload();
+
         foreach (var form in _forms)
         {
             await form.ResetPageAndClearCacheAsync();
         }
+    }
+
+    private void ResetOverlayForReload()
+    {
+        if (_overlayForm == null || _overlayForm.IsDisposed) return;
+
+        if (_overlayForcingHideMode)
+        {
+            foreach (var form in _forms)
+            {
+                form.SetOverlayHideMode(false);
+            }
+            _overlayForcingHideMode = false;
+        }
+
+        _overlayForm.Close();
+        _overlayForm = null;
     }
 
     private void ApplyMode()
@@ -1061,6 +1147,7 @@ public sealed class DeskForm : Form
     private readonly CancellationTokenSource _initCts = new();
     private bool _initStarted;
     private bool _closing;
+    private double? _pendingOverlayBackgroundBlur;
     private const int HR_RESOURCE_NOT_READY = unchecked((int)0x8007139F);
 
     public DeskForm(string url, Rectangle targetBounds, Rectangle virtualBounds)
@@ -1178,7 +1265,7 @@ public sealed class DeskForm : Form
         if (_wv == null || _wv.IsDisposed || _wv.CoreWebView2 == null) return;
         try
         {
-            _wv.CoreWebView2.Reload();
+            _wv.CoreWebView2.Navigate(BuildCacheBustedUrl("wv2wall_refresh"));
         }
         catch
         {
@@ -1232,7 +1319,7 @@ public sealed class DeskForm : Form
 
         try
         {
-            _wv.CoreWebView2.Navigate(BuildResetUrl());
+            _wv.CoreWebView2.Navigate(BuildCacheBustedUrl("wv2wall_reset"));
         }
         catch
         {
@@ -1288,7 +1375,51 @@ public sealed class DeskForm : Form
         }
     }
 
-    private string BuildResetUrl()
+    public void SetOverlayBackgroundBlur(double blurPx)
+    {
+        if (double.IsNaN(blurPx) || double.IsInfinity(blurPx)) return;
+        _pendingOverlayBackgroundBlur = Math.Max(0, blurPx);
+        System.Diagnostics.Debug.WriteLine($"[DeskForm] SetOverlayBackgroundBlur={blurPx} wvReady={_wv?.CoreWebView2 != null}");
+        if (_wv == null || _wv.IsDisposed || _wv.CoreWebView2 == null) return;
+        _ = SetOverlayBackgroundBlurInternal(_pendingOverlayBackgroundBlur.Value);
+    }
+
+    private async Task SetOverlayBackgroundBlurInternal(double blurPx)
+    {
+        if (_wv == null || _wv.IsDisposed || _wv.CoreWebView2 == null) return;
+
+        string blurValue = blurPx.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string script =
+            "(() => {" +
+            "const blur = " + blurValue + ";" +
+            "const f = blur > 0 ? 'blur(' + blur + 'px)' : '';" +
+            "document.documentElement.style.setProperty('--wv2wall-overlay-blur', blur + 'px');" +
+            "const media = document.getElementById('regular-bg-media');" +
+            "if (media) {" +
+            "media.querySelectorAll('img, video').forEach((node) => {" +
+            "node.style.filter = f;" +
+            "});" +
+            "}" +
+            "const shader = document.getElementById('shader-bg');" +
+            "if (shader && shader.style) { shader.style.filter = f; }" +
+            "const header = document.querySelector('.home-logo-section');" +
+            "if (header && header.style) { header.style.filter = f; }" +
+            "const statusLine = document.getElementById('status-line');" +
+            "if (statusLine && statusLine.style) { statusLine.style.filter = f; }" +
+            "})();";
+
+        try
+        {
+            string result = await _wv.CoreWebView2.ExecuteScriptAsync(script);
+            System.Diagnostics.Debug.WriteLine($"[DeskForm] ExecuteScriptAsync result={result}");
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[DeskForm] ExecuteScriptAsync exception: {ex.Message}");
+        }
+    }
+
+    private string BuildCacheBustedUrl(string key)
     {
         string target = _url;
         int hashIndex = target.IndexOf('#');
@@ -1296,7 +1427,7 @@ public sealed class DeskForm : Form
         string basePart = hashIndex >= 0 ? target.Substring(0, hashIndex) : target;
         string separator = basePart.Contains("?") ? "&" : "?";
         long stamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        return $"{basePart}{separator}wv2wall_reset={stamp}{hash}";
+        return $"{basePart}{separator}{key}={stamp}{hash}";
     }
 
     public void RequestUiAccentRgb(Action<string?> callback)
@@ -1372,6 +1503,11 @@ public sealed class DeskForm : Form
                 _wv.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
                 _wv.CoreWebView2.Settings.AreDevToolsEnabled = false;
                 _wv.CoreWebView2.Navigate(_url);
+
+                if (_pendingOverlayBackgroundBlur.HasValue)
+                {
+                    await SetOverlayBackgroundBlurInternal(_pendingOverlayBackgroundBlur.Value);
+                }
                 return;
             }
             catch (COMException ex) when (ex.ErrorCode == HR_RESOURCE_NOT_READY)

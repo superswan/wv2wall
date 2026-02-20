@@ -1,6 +1,8 @@
 using System;
 using System.Drawing;
+using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -15,6 +17,7 @@ using Microsoft.Web.WebView2.WinForms;
 public sealed class OverlayForm : Form
 {
     public event Action<bool>? OverlayVisibilityChanged;
+    public event Action<double>? OverlayBlurRequested;
 
     private const int WS_EX_TOOLWINDOW = 0x00000080;
     private const int HR_RESOURCE_NOT_READY = unchecked((int)0x8007139F);
@@ -26,7 +29,9 @@ public sealed class OverlayForm : Form
     private bool _closing;
     private bool _ready; // true once WebView2 has navigated and is usable
     private string? _pendingModal; // modal to open once ready
+    private bool _pendingShowOnly;
     private string? _pendingAccentRgb;
+    private Rectangle? _pendingViewport;
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
@@ -155,12 +160,22 @@ public sealed class OverlayForm : Form
                     ApplyUiAccent(_pendingAccentRgb);
                 }
 
+                if (_pendingViewport.HasValue)
+                {
+                    ApplyOverlayViewport(_pendingViewport.Value);
+                }
+
                 // If a modal was requested before we were ready, open it now
                 if (_pendingModal != null)
                 {
                     var modal = _pendingModal;
                     _pendingModal = null;
                     DoShowModal(modal);
+                }
+                else if (_pendingShowOnly)
+                {
+                    _pendingShowOnly = false;
+                    DoShowOverlayOnly();
                 }
 
                 return;
@@ -181,16 +196,129 @@ public sealed class OverlayForm : Form
     {
         try
         {
-            string message = e.TryGetWebMessageAsString();
-            if (message == "hide" || message == "close")
+            string? message = null;
+            try { message = e.TryGetWebMessageAsString(); } catch { }
+
+            System.Diagnostics.Debug.WriteLine($"[OverlayForm] WebMessageReceived string={message ?? "(null)"}");
+
+            if (TryHandleOverlayMessage(message))
             {
-                if (InvokeRequired)
-                    Invoke((MethodInvoker)HideOverlay);
-                else
-                    HideOverlay();
+                return;
             }
+
+            string? json = null;
+            try { json = e.WebMessageAsJson; } catch { }
+            System.Diagnostics.Debug.WriteLine($"[OverlayForm] WebMessageReceived json={json ?? "(null)"}");
+            if (TryHandleOverlayMessage(json))
+            {
+                return;
+            }
+
+            System.Diagnostics.Debug.WriteLine("[OverlayForm] WebMessageReceived: unhandled message");
         }
-        catch { }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[OverlayForm] WebMessageReceived exception: {ex.Message}");
+        }
+    }
+
+    private bool TryHandleOverlayMessage(string? rawMessage)
+    {
+        if (string.IsNullOrWhiteSpace(rawMessage)) return false;
+
+        string message = rawMessage.Trim();
+        if (message == "hide" || message == "close")
+        {
+            if (InvokeRequired)
+                Invoke((MethodInvoker)HideOverlay);
+            else
+                HideOverlay();
+            return true;
+        }
+
+        if (message.StartsWith("overlay-blur:", StringComparison.OrdinalIgnoreCase))
+        {
+            string value = message.Substring("overlay-blur:".Length).Trim();
+            if (!double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double blur))
+            {
+                return true;
+            }
+
+            NotifyOverlayBlurRequested(blur);
+            return true;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(message);
+            JsonElement root = doc.RootElement;
+
+            if (root.ValueKind == JsonValueKind.String)
+            {
+                string nested = root.GetString() ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(nested)) return true;
+                return TryHandleOverlayMessage(nested);
+            }
+
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            if (!root.TryGetProperty("type", out JsonElement typeEl) || typeEl.ValueKind != JsonValueKind.String)
+            {
+                return false;
+            }
+
+            string? type = typeEl.GetString();
+            if (!string.Equals(type, "overlay-blur", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (!root.TryGetProperty("blur", out JsonElement blurEl))
+            {
+                return true;
+            }
+
+            if (blurEl.ValueKind == JsonValueKind.Number && blurEl.TryGetDouble(out double blurNum))
+            {
+                NotifyOverlayBlurRequested(blurNum);
+                return true;
+            }
+
+            if (blurEl.ValueKind == JsonValueKind.String)
+            {
+                string blurText = blurEl.GetString() ?? string.Empty;
+                if (double.TryParse(blurText, NumberStyles.Float, CultureInfo.InvariantCulture, out double blurParsed))
+                {
+                    NotifyOverlayBlurRequested(blurParsed);
+                    return true;
+                }
+            }
+
+            return true;
+        }
+        catch
+        {
+        }
+
+        return false;
+    }
+
+    private void NotifyOverlayBlurRequested(double blur)
+    {
+        if (double.IsNaN(blur) || double.IsInfinity(blur)) return;
+        double clamped = Math.Max(0, blur);
+        System.Diagnostics.Debug.WriteLine($"[OverlayForm] NotifyOverlayBlurRequested blur={clamped}");
+        if (InvokeRequired)
+        {
+            Invoke((MethodInvoker)(() => OverlayBlurRequested?.Invoke(clamped)));
+        }
+        else
+        {
+            OverlayBlurRequested?.Invoke(clamped);
+        }
     }
 
     /// <summary>
@@ -319,6 +447,41 @@ public sealed class OverlayForm : Form
         }
     }
 
+    public void ApplyOverlayViewport(Rectangle viewport)
+    {
+        if (InvokeRequired)
+        {
+            BeginInvoke((MethodInvoker)(() => ApplyOverlayViewport(viewport)));
+            return;
+        }
+
+        _pendingViewport = viewport;
+
+        if (IsDisposed || _closing || !_ready || _wv.IsDisposed || _wv.CoreWebView2 == null) return;
+
+        string left = viewport.Left.ToString();
+        string top = viewport.Top.ToString();
+        string width = viewport.Width.ToString();
+        string height = viewport.Height.ToString();
+        string script =
+            "(() => {" +
+            "const root = document.documentElement;" +
+            "root.style.setProperty('--overlay-anchor-left', '" + left + "px');" +
+            "root.style.setProperty('--overlay-anchor-top', '" + top + "px');" +
+            "root.style.setProperty('--overlay-anchor-width', '" + width + "px');" +
+            "root.style.setProperty('--overlay-anchor-height', '" + height + "px');" +
+            "window.dispatchEvent(new Event('overlayViewportChanged'));" +
+            "})();";
+
+        try
+        {
+            _ = _wv.CoreWebView2.ExecuteScriptAsync(script);
+        }
+        catch
+        {
+        }
+    }
+
     /// <summary>
     /// Show the overlay and tell the JS page to open a specific modal.
     /// modalName is one of: "run", "menu3", "sysinfo"
@@ -331,6 +494,7 @@ public sealed class OverlayForm : Form
         // Init is already running in background from constructor.
         if (!_ready)
         {
+            _pendingShowOnly = false;
             _pendingModal = modalName;
             
             // Capture previous window now just in case
@@ -341,8 +505,25 @@ public sealed class OverlayForm : Form
         DoShowModal(modalName);
     }
 
+    public void ShowOverlayOnly()
+    {
+        if (IsDisposed || _closing) return;
+
+        if (!_ready)
+        {
+            _pendingModal = null;
+            _pendingShowOnly = true;
+            _previousForegroundWindow = GetForegroundWindow();
+            return;
+        }
+
+        DoShowOverlayOnly();
+    }
+
     private void DoShowModal(string modalName)
     {
+        _pendingShowOnly = false;
+
         // Capture previous window
         if (_previousForegroundWindow == IntPtr.Zero)
             _previousForegroundWindow = GetForegroundWindow();
@@ -376,6 +557,40 @@ public sealed class OverlayForm : Form
         {
             string json = $"{{\"type\":\"open\",\"modal\":\"{modalName}\"}}";
             _wv.CoreWebView2.PostWebMessageAsJson(json);
+        }
+
+        _ = EnsureOverlayInputFocusAsync();
+    }
+
+    private void DoShowOverlayOnly()
+    {
+        _pendingShowOnly = false;
+        _pendingModal = null;
+
+        // Capture previous window
+        if (_previousForegroundWindow == IntPtr.Zero)
+            _previousForegroundWindow = GetForegroundWindow();
+
+        Opacity = 1;
+        Show();
+        OverlayVisibilityChanged?.Invoke(true);
+
+        TopMost = true;
+        ForceWindowAndWebViewFocus();
+
+        if (!_wv.IsDisposed)
+        {
+            _wv.Focus();
+            IntPtr wvHwnd = GetWebViewHandle();
+            if (wvHwnd != IntPtr.Zero)
+            {
+                _ = RetryFocusAsync(wvHwnd);
+            }
+        }
+
+        if (_wv.CoreWebView2 != null)
+        {
+            _wv.CoreWebView2.PostWebMessageAsJson("{\"type\":\"show-only\"}");
         }
 
         _ = EnsureOverlayInputFocusAsync();
