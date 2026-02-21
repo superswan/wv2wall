@@ -27,6 +27,7 @@ internal sealed class WallpaperContext : ApplicationContext
     private readonly NotifyIcon _tray;
     private readonly ContextMenuStrip _menu;
     private readonly List<ToolStripMenuItem> _monitorItems = new();
+    private readonly List<ToolStripMenuItem> _mainMonitorItems = new();
     private readonly List<DeskForm> _forms = new();
     private readonly HashSet<int> _overlayShortcutKeysDown = new();
     private ToolStripMenuItem? _spanItem;
@@ -42,6 +43,8 @@ internal sealed class WallpaperContext : ApplicationContext
     private bool _overlayForcingHideMode;
     private OverlayForm? _overlayForm;
     private double _overlayRequestedBackgroundBlur;
+    private CancellationTokenSource? _blurDebounceCts;
+    private int _mainMonitor = -1; // -1 = auto (use primary)
     private readonly string _settingsPath;
 
     private const string SettingsFileName = "settings.json";
@@ -183,16 +186,6 @@ internal sealed class WallpaperContext : ApplicationContext
                     if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && vk == 0x1B)
                     {
                         _overlayForm.TriggerEscape();
-                        return (IntPtr)1;
-                    }
-
-                    // Ensure overlay keyboard navigation works immediately on open,
-                    // even before focus fully settles to the WebView window.
-                    if (IsOverlayNavigationKey(vk) &&
-                        (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP))
-                    {
-                        bool isKeyDown = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-                        _overlayForm.TriggerNavigationKey(vk, isKeyDown);
                         return (IntPtr)1;
                     }
 
@@ -572,9 +565,30 @@ internal sealed class WallpaperContext : ApplicationContext
     {
         _overlayRequestedBackgroundBlur = Math.Max(0, blur);
         System.Diagnostics.Debug.WriteLine($"[WallpaperContext] OnOverlayBlurRequested blur={blur} forms={_forms.Count}");
+
+        // Debounce rapid blur messages so only the last value in a burst is applied.
+        _blurDebounceCts?.Cancel();
+        var cts = new CancellationTokenSource();
+        _blurDebounceCts = cts;
+        _ = ApplyBlurAfterDelay(cts.Token);
+    }
+
+    private async Task ApplyBlurAfterDelay(CancellationToken token)
+    {
+        try
+        {
+            await Task.Delay(30, token);
+        }
+        catch (TaskCanceledException)
+        {
+            return;
+        }
+        if (token.IsCancellationRequested) return;
+        double blur = _overlayRequestedBackgroundBlur;
+        System.Diagnostics.Debug.WriteLine($"[WallpaperContext] ApplyBlurAfterDelay blur={blur} forms={_forms.Count}");
         foreach (var form in _forms)
         {
-            form.SetOverlayBackgroundBlur(_overlayRequestedBackgroundBlur);
+            form.SetOverlayBackgroundBlur(blur);
         }
     }
 
@@ -615,9 +629,39 @@ internal sealed class WallpaperContext : ApplicationContext
 
     private Rectangle GetOverlayAnchorViewport()
     {
+        var screens = Screen.AllScreens;
+        Rectangle virtualBounds = SystemInformation.VirtualScreen;
+
+        // If a main monitor is explicitly set, always use that screen's bounds
+        // for overlay centering, regardless of wallpaper mode.
+        if (_mainMonitor >= 0 && _mainMonitor < screens.Length)
+        {
+            Rectangle mainBounds = screens[_mainMonitor].Bounds;
+            return new Rectangle(
+                mainBounds.Left - virtualBounds.Left,
+                mainBounds.Top - virtualBounds.Top,
+                mainBounds.Width,
+                mainBounds.Height
+            );
+        }
+
         if (_forms.Count == 0)
         {
-            return new Rectangle(0, 0, SystemInformation.VirtualScreen.Width, SystemInformation.VirtualScreen.Height);
+            // No main monitor set, no forms - use primary screen
+            for (int i = 0; i < screens.Length; i++)
+            {
+                if (screens[i].Primary)
+                {
+                    Rectangle primaryBounds = screens[i].Bounds;
+                    return new Rectangle(
+                        primaryBounds.Left - virtualBounds.Left,
+                        primaryBounds.Top - virtualBounds.Top,
+                        primaryBounds.Width,
+                        primaryBounds.Height
+                    );
+                }
+            }
+            return new Rectangle(0, 0, virtualBounds.Width, virtualBounds.Height);
         }
 
         int index = -1;
@@ -633,7 +677,6 @@ internal sealed class WallpaperContext : ApplicationContext
             }
             else
             {
-                var screens = Screen.AllScreens;
                 for (int i = 0; i < screens.Length; i++)
                 {
                     if (screens[i].Primary)
@@ -647,7 +690,6 @@ internal sealed class WallpaperContext : ApplicationContext
 
         if (index < 0 || index >= _forms.Count) index = 0;
 
-        Rectangle virtualBounds = SystemInformation.VirtualScreen;
         Rectangle target = _forms[index].Bounds;
         return new Rectangle(
             target.Left - virtualBounds.Left,
@@ -661,6 +703,7 @@ internal sealed class WallpaperContext : ApplicationContext
     {
         _menu.Items.Clear();
         _monitorItems.Clear();
+        _mainMonitorItems.Clear();
 
         _menu.Items.Add(new ToolStripMenuItem("Set URL...", null, (_, _) => AskForUrl()));
         _menu.Items.Add(new ToolStripSeparator());
@@ -681,6 +724,26 @@ internal sealed class WallpaperContext : ApplicationContext
         }
 
         _menu.Items.Add(new ToolStripSeparator());
+
+        // "Set Main Monitor" submenu - determines overlay centering
+        var mainMonitorMenu = new ToolStripMenuItem("Set Main Monitor");
+        {
+            var autoItem = new ToolStripMenuItem("Auto (Primary)", null, (_, _) => SetMainMonitor(-1));
+            _mainMonitorItems.Add(autoItem);
+            mainMonitorMenu.DropDownItems.Add(autoItem);
+
+            for (int i = 0; i < screens.Length; i++)
+            {
+                int index = i;
+                string label = screens[i].Primary
+                    ? $"Monitor {i + 1} (Primary)"
+                    : $"Monitor {i + 1}";
+                var monItem = new ToolStripMenuItem(label, null, (_, _) => SetMainMonitor(index));
+                _mainMonitorItems.Add(monItem);
+                mainMonitorMenu.DropDownItems.Add(monItem);
+            }
+        }
+        _menu.Items.Add(mainMonitorMenu);
 
         _overlayEnabledItem = new ToolStripMenuItem("Enable Overlay", null, (_, _) => ToggleOverlay());
         _overlayEnabledItem.Checked = _overlayEnabled;
@@ -720,6 +783,13 @@ internal sealed class WallpaperContext : ApplicationContext
         _selectedMonitor = index;
         _mode = WallpaperMode.Single;
         ApplyMode();
+        UpdateChecks();
+    }
+
+    private void SetMainMonitor(int index)
+    {
+        _mainMonitor = index;
+        SaveSettings();
         UpdateChecks();
     }
 
@@ -903,6 +973,15 @@ internal sealed class WallpaperContext : ApplicationContext
             _monitorItems[i].Checked = _mode == WallpaperMode.Single && i == _selectedMonitor;
         }
 
+        // Main monitor submenu: index 0 = "Auto", index 1..N = monitor 0..N-1
+        for (int i = 0; i < _mainMonitorItems.Count; i++)
+        {
+            if (i == 0)
+                _mainMonitorItems[i].Checked = _mainMonitor < 0;
+            else
+                _mainMonitorItems[i].Checked = _mainMonitor == (i - 1);
+        }
+
         if (_overlayEnabledItem != null)
         {
             _overlayEnabledItem.Checked = _overlayEnabled;
@@ -928,6 +1007,8 @@ internal sealed class WallpaperContext : ApplicationContext
             {
                 _selectedMonitor = settings.SelectedMonitor;
             }
+
+            _mainMonitor = settings.MainMonitor;
         }
         catch
         {
@@ -947,7 +1028,8 @@ internal sealed class WallpaperContext : ApplicationContext
             var settings = new AppSettings
             {
                 MonitorMode = _mode.ToString(),
-                SelectedMonitor = _selectedMonitor
+                SelectedMonitor = _selectedMonitor,
+                MainMonitor = _mainMonitor
             };
 
             string json = JsonSerializer.Serialize(settings);
@@ -994,6 +1076,7 @@ internal sealed class WallpaperContext : ApplicationContext
     {
         public string MonitorMode { get; set; } = WallpaperMode.Span.ToString();
         public int SelectedMonitor { get; set; }
+        public int MainMonitor { get; set; } = -1; // -1 = auto (primary)
     }
 
     private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -1148,6 +1231,7 @@ public sealed class DeskForm : Form
     private bool _initStarted;
     private bool _closing;
     private double? _pendingOverlayBackgroundBlur;
+    private int _blurVersion;
     private const int HR_RESOURCE_NOT_READY = unchecked((int)0x8007139F);
 
     public DeskForm(string url, Rectangle targetBounds, Rectangle virtualBounds)
@@ -1379,14 +1463,17 @@ public sealed class DeskForm : Form
     {
         if (double.IsNaN(blurPx) || double.IsInfinity(blurPx)) return;
         _pendingOverlayBackgroundBlur = Math.Max(0, blurPx);
-        System.Diagnostics.Debug.WriteLine($"[DeskForm] SetOverlayBackgroundBlur={blurPx} wvReady={_wv?.CoreWebView2 != null}");
+        int version = ++_blurVersion;
+        System.Diagnostics.Debug.WriteLine($"[DeskForm] SetOverlayBackgroundBlur={blurPx} v={version} wvReady={_wv?.CoreWebView2 != null}");
         if (_wv == null || _wv.IsDisposed || _wv.CoreWebView2 == null) return;
-        _ = SetOverlayBackgroundBlurInternal(_pendingOverlayBackgroundBlur.Value);
+        _ = SetOverlayBackgroundBlurInternal(_pendingOverlayBackgroundBlur.Value, version);
     }
 
-    private async Task SetOverlayBackgroundBlurInternal(double blurPx)
+    private async Task SetOverlayBackgroundBlurInternal(double blurPx, int version = 0)
     {
         if (_wv == null || _wv.IsDisposed || _wv.CoreWebView2 == null) return;
+        // Skip if a newer blur request has already been queued
+        if (version > 0 && version != _blurVersion) return;
 
         string blurValue = blurPx.ToString(System.Globalization.CultureInfo.InvariantCulture);
         string script =
@@ -1394,18 +1481,20 @@ public sealed class DeskForm : Form
             "const blur = " + blurValue + ";" +
             "const f = blur > 0 ? 'blur(' + blur + 'px)' : '';" +
             "document.documentElement.style.setProperty('--wv2wall-overlay-blur', blur + 'px');" +
+            "var baseBlur = 0;" +
+            "try {" +
+            "var raw = localStorage.getItem('developerSettings');" +
+            "if (raw) { var p = JSON.parse(raw); var v = parseFloat(p && p.backgroundBlur); if (isFinite(v) && v > 0) baseBlur = v; }" +
+            "} catch(e) {}" +
+            "var imgF = blur > 0 ? f : (baseBlur > 0 ? 'blur(' + baseBlur + 'px)' : '');" +
             "const media = document.getElementById('regular-bg-media');" +
             "if (media) {" +
             "media.querySelectorAll('img, video').forEach((node) => {" +
-            "node.style.filter = f;" +
+            "node.style.filter = imgF;" +
             "});" +
             "}" +
             "const shader = document.getElementById('shader-bg');" +
-            "if (shader && shader.style) { shader.style.filter = f; }" +
-            "const header = document.querySelector('.home-logo-section');" +
-            "if (header && header.style) { header.style.filter = f; }" +
-            "const statusLine = document.getElementById('status-line');" +
-            "if (statusLine && statusLine.style) { statusLine.style.filter = f; }" +
+            "if (shader && shader.style) { shader.style.filter = blur > 0 ? f : ''; }" +
             "})();";
 
         try

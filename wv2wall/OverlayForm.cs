@@ -63,6 +63,41 @@ public sealed class OverlayForm : Form
     [DllImport("kernel32.dll")]
     private static extern uint GetCurrentThreadId();
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out POINT lpPoint);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetCursorPos(int X, int Y);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct INPUT
+    {
+        public uint type;
+        public MOUSEINPUT mi;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MOUSEINPUT
+    {
+        public int dx, dy;
+        public uint mouseData, dwFlags, time;
+        public IntPtr dwExtraInfo;
+    }
+
+    private const uint INPUT_MOUSE = 0;
+    private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+    private const uint MOUSEEVENTF_LEFTUP = 0x0004;
+    private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+    private const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+    private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
+    private const uint MOUSEEVENTF_MOVE = 0x0001;
+
     private IntPtr _previousForegroundWindow;
 
     public bool IsOverlayVisible => Visible && !IsDisposed && _ready;
@@ -538,28 +573,18 @@ public sealed class OverlayForm : Form
         // Strong activation so keyboard works without an extra click.
         TopMost = true;
         ForceWindowAndWebViewFocus();
-        
-        if (!_wv.IsDisposed)
-        {
-            _wv.Focus();
-            // Force focus into the WebView2 internal window (Child HWND)
-            // This is the key fix for "keyboard doesn't work until clicked"
-            IntPtr wvHwnd = GetWebViewHandle();
-            if (wvHwnd != IntPtr.Zero)
-            {
-                // Retry loop to make sure renderer is ready to receive input
-                _ = RetryFocusAsync(wvHwnd);
-            }
-        }
 
-        // Send a message to the overlay page to open the modal
+        // Send a message to the overlay page to open the modal FIRST,
+        // then focus. This way JS has time to process the message and
+        // show the modal before we try to focus elements inside it.
         if (_wv.CoreWebView2 != null)
         {
             string json = $"{{\"type\":\"open\",\"modal\":\"{modalName}\"}}";
             _wv.CoreWebView2.PostWebMessageAsJson(json);
         }
 
-        _ = EnsureOverlayInputFocusAsync();
+        // Unified focus sequence: Win32 focus + WebView focus + JS element focus
+        _ = FocusSequenceAsync();
     }
 
     private void DoShowOverlayOnly()
@@ -578,22 +603,12 @@ public sealed class OverlayForm : Form
         TopMost = true;
         ForceWindowAndWebViewFocus();
 
-        if (!_wv.IsDisposed)
-        {
-            _wv.Focus();
-            IntPtr wvHwnd = GetWebViewHandle();
-            if (wvHwnd != IntPtr.Zero)
-            {
-                _ = RetryFocusAsync(wvHwnd);
-            }
-        }
-
         if (_wv.CoreWebView2 != null)
         {
             _wv.CoreWebView2.PostWebMessageAsJson("{\"type\":\"show-only\"}");
         }
 
-        _ = EnsureOverlayInputFocusAsync();
+        _ = FocusSequenceAsync();
     }
 
     private void ForceWindowAndWebViewFocus()
@@ -637,68 +652,198 @@ public sealed class OverlayForm : Form
         }
     }
 
-    private async Task RetryFocusAsync(IntPtr hWnd)
+    private async Task FocusSequenceAsync()
     {
-        for (int i = 0; i < 10; i++)
+        // Step 1: Force Win32 focus onto the overlay + WebView2 renderer
+        ForceWindowAndWebViewFocus();
+        if (!_wv.IsDisposed)
         {
-            if (IsDisposed || !IsWindow(hWnd)) break;
-            SetFocus(hWnd);
-            await Task.Delay(20);
+            _wv.Focus();
+            IntPtr wvHwnd = GetWebViewHandle();
+            if (wvHwnd != IntPtr.Zero) SetFocus(wvHwnd);
         }
+
+        // Step 2: Wait for JS to process the modal-open message and render
+        await Task.Delay(80);
+        if (IsDisposed || _closing || !Visible) return;
+
+        // Step 3: Re-force Win32 focus (OS may have stolen it back)
+        ForceWindowAndWebViewFocus();
+
+        // Step 4: Inject a real hardware click into the WebView2 to satisfy
+        // Chromium's trusted user-gesture requirement, then focus the target element
+        await InjectClickAndFocusAsync();
     }
 
-    private async Task EnsureOverlayInputFocusAsync()
+    /// <summary>
+    /// Asks JS for the click target's screen coordinates, saves/restores the real
+    /// cursor position, injects a SendInput click at the target, then calls JS
+    /// focus() on the element.  This satisfies Chromium's user-gesture gate so
+    /// keyboard input works immediately.
+    /// </summary>
+    private async Task InjectClickAndFocusAsync()
     {
-        const string focusScript = @"(() => {
+        // JS: find the best focusable element and return its screen-space centre.
+        // For inputs (run, window-switcher) returns the input's coordinates.
+        // For non-input modals returns a safe "scrim" pixel at (1,1) - a neutral
+        // spot on the overlay background that won't trigger any button/card.
+        const string coordScript = @"(() => {
   const isVisible = (el) => {
+    if (!el) return false;
     const style = getComputedStyle(el);
-    return style.visibility !== 'hidden' && style.display !== 'none' && el.offsetParent !== null;
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    const overlay = el.closest('.menu3run-modal-overlay, .menu3-modal-overlay, .menu-modal-overlay, .quickmenu-modal-overlay');
+    if (overlay && !overlay.classList.contains('active')) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
   };
-  const selectors = [
-    '#menu3run-input',
-    'input:not([type=""hidden""]):not([disabled])',
-    'textarea:not([disabled])',
-    '[contenteditable=""true""]',
-    '[tabindex]:not([tabindex=""-1""])'
-  ];
-  for (const sel of selectors) {
+  // Priority 1: text inputs - click directly on them
+  const inputSels = ['#menu3run-input', '#menu3-window-input'];
+  for (const sel of inputSels) {
     const el = document.querySelector(sel);
-    if (!el || !isVisible(el)) continue;
-    try {
-      el.focus({ preventScroll: true });
-      if (typeof el.select === 'function') el.select();
-      return true;
-    } catch {}
+    if (el && isVisible(el)) {
+      const r = el.getBoundingClientRect();
+      return JSON.stringify({ x: Math.round(r.left + r.width/2), y: Math.round(r.top + r.height/2), type: 'input' });
+    }
   }
-  if (document.body) {
-    document.body.tabIndex = -1;
-    document.body.focus({ preventScroll: true });
+  // Priority 2: non-input modals - right-click in place (no cursor move).
+  // Suppress the context menu, then signal C# to right-click at current pos.
+  const anyActive = document.querySelector('.menu3-modal-overlay.active, .menu-modal-overlay.active, .quickmenu-modal-overlay.active, .menu3run-modal-overlay.active');
+  if (anyActive) {
+    const suppress = (e) => { e.preventDefault(); e.stopPropagation(); };
+    document.addEventListener('contextmenu', suppress, { capture: true, once: true });
+    setTimeout(() => document.removeEventListener('contextmenu', suppress, { capture: true }), 500);
+    return JSON.stringify({ x: 0, y: 0, type: 'inplace' });
+  }
+  return 'null';
+})();";
+
+        // JS: focus the input element after the click has been injected
+        const string postClickFocus = @"(() => {
+  const sels = ['#menu3run-input', '#menu3-window-input'];
+  for (const sel of sels) {
+    const el = document.querySelector(sel);
+    if (!el) continue;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+    const overlay = el.closest('.menu3run-modal-overlay, .menu3-modal-overlay');
+    if (overlay && !overlay.classList.contains('active')) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    el.focus({ preventScroll: true });
+    if (typeof el.select === 'function') el.select();
+    return true;
   }
   return false;
 })();";
 
-        for (int i = 0; i < 25; i++)
+        for (int attempt = 0; attempt < 8; attempt++)
         {
             if (IsDisposed || _closing || !Visible) return;
+            if (_wv.IsDisposed || _wv.CoreWebView2 == null) return;
 
-            ForceWindowAndWebViewFocus();
-
-            if (!_wv.IsDisposed)
+            try
             {
-                try
+                string result = await _wv.CoreWebView2.ExecuteScriptAsync(coordScript);
+                if (string.IsNullOrEmpty(result) || result == "\"null\"" || result == "null")
                 {
-                    if (_wv.CoreWebView2 != null)
-                    {
-                        await _wv.CoreWebView2.ExecuteScriptAsync(focusScript);
-                    }
+                    await Task.Delay(40);
+                    continue;
                 }
-                catch
-                {
-                }
-            }
 
-            await Task.Delay(40);
+                // Parse JSON coords: {"x":123,"y":456,"type":"input"}
+                string json = result.Trim('"').Replace("\\\"", "\"");
+                var parsed = System.Text.Json.JsonSerializer.Deserialize<ClickTarget>(json);
+                if (parsed == null)
+                {
+                    await Task.Delay(40);
+                    continue;
+                }
+
+                if (parsed.type == "inplace")
+                {
+                    // Right-click at the current cursor position without moving it.
+                    // No cursor save/restore, no freeze needed - cursor stays put.
+                    GetCursorPos(out POINT curPos);
+                    InjectMouseClick(curPos.X, curPos.Y, rightClick: true);
+                    await Task.Delay(30);
+                    return;
+                }
+
+                if (parsed.x == 0 && parsed.y == 0)
+                {
+                    await Task.Delay(40);
+                    continue;
+                }
+
+                // Convert WebView client coords to screen coords
+                int screenX = Left + parsed.x;
+                int screenY = Top + parsed.y;
+
+                // Freeze follow-mode so the cursor move doesn't jerk the modal
+                await _wv.CoreWebView2.ExecuteScriptAsync("window.__wv2_freeze_follow = true");
+
+                // Left-click for inputs (places caret) with cursor save/restore.
+                GetCursorPos(out POINT savedCursor);
+                InjectMouseClick(screenX, screenY, rightClick: false);
+                await Task.Delay(30);
+                SetCursorPos(savedCursor.X, savedCursor.Y);
+
+                // Focus the input and place the caret
+                await Task.Delay(15);
+                await _wv.CoreWebView2.ExecuteScriptAsync(postClickFocus);
+
+                // Unfreeze follow-mode
+                await Task.Delay(20);
+                await _wv.CoreWebView2.ExecuteScriptAsync("window.__wv2_freeze_follow = false");
+
+                return;
+            }
+            catch
+            {
+                await Task.Delay(40);
+            }
         }
+    }
+
+    private void InjectMouseClick(int screenX, int screenY, bool rightClick = false)
+    {
+        var virtualBounds = SystemInformation.VirtualScreen;
+        int absX = (int)(((screenX - virtualBounds.Left) * 65535.0) / virtualBounds.Width);
+        int absY = (int)(((screenY - virtualBounds.Top) * 65535.0) / virtualBounds.Height);
+
+        uint downFlag = rightClick ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
+        uint upFlag = rightClick ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
+
+        var inputs = new INPUT[3];
+
+        // Move
+        inputs[0].type = INPUT_MOUSE;
+        inputs[0].mi.dx = absX;
+        inputs[0].mi.dy = absY;
+        inputs[0].mi.dwFlags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE | 0x4000 /* VIRTUALDESK */;
+
+        // Down
+        inputs[1].type = INPUT_MOUSE;
+        inputs[1].mi.dx = absX;
+        inputs[1].mi.dy = absY;
+        inputs[1].mi.dwFlags = MOUSEEVENTF_ABSOLUTE | downFlag | 0x4000;
+
+        // Up
+        inputs[2].type = INPUT_MOUSE;
+        inputs[2].mi.dx = absX;
+        inputs[2].mi.dy = absY;
+        inputs[2].mi.dwFlags = MOUSEEVENTF_ABSOLUTE | upFlag | 0x4000;
+
+        SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+    }
+
+    private sealed class ClickTarget
+    {
+        public int x { get; set; }
+        public int y { get; set; }
+        public string type { get; set; } = "";
+        public string sel { get; set; } = "";
     }
 
     /// <summary>
