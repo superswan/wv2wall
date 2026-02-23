@@ -276,6 +276,10 @@ internal sealed class WallpaperContext : ApplicationContext
     private static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
     private static extern short GetKeyState(int nVirtKey);
 
     private const int LVM_SETITEMSTATE = 0x1000 + 43;
@@ -399,6 +403,12 @@ internal sealed class WallpaperContext : ApplicationContext
                 {
                     _isWallpaperFocused = true;
                     _lastWallpaperInteractionTick = Environment.TickCount64;
+
+                    IntPtr root = GetAncestor(hWndUnderMouse, GetAncestorFlags.GetRoot);
+                    if (root != IntPtr.Zero)
+                    {
+                        SetForegroundWindow(root);
+                    }
                 }
 
                 DeskForm? targetForm = null;
